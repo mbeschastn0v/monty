@@ -96,62 +96,6 @@ impl MontyError {
     }
 }
 
-/// Raised when Python code has syntax errors or cannot be parsed by Monty.
-///
-/// Inherits from `MontyError`. The inner exception is always a `SyntaxError`.
-#[pyclass(extends=MontyError, module="pydantic_monty", skip_from_py_object)]
-#[derive(Clone)]
-pub struct MontySyntaxError;
-
-impl MontySyntaxError {
-    /// Creates a new `MontySyntaxError` with the given message.
-    #[must_use]
-    pub fn new_err(py: Python<'_>, exc: MontyException) -> PyErr {
-        let base_error = MontyError::new(exc);
-        let init = PyClassInitializer::from(base_error).add_subclass(Self);
-        match Py::new(py, init) {
-            Ok(err) => PyErr::from_value(err.into_bound(py).into_any()),
-            Err(e) => e,
-        }
-    }
-}
-
-#[pymethods]
-impl MontySyntaxError {
-    /// Returns formatted exception string.
-    ///
-    /// Args:
-    ///     format: 'type-msg' - 'ExceptionType: message' format
-    ///             'msg' - just the message
-    #[pyo3(signature = (format = "msg"))]
-    #[expect(clippy::needless_pass_by_value, reason = "required by macro")]
-    fn display(slf: PyRef<'_, Self>, format: &str) -> PyResult<String> {
-        let parent = slf.as_super();
-        match format {
-            "msg" => Ok(parent.message().unwrap_or_default().to_string()),
-            "type-msg" => Ok(parent.exc.summary()),
-            _ => Err(exceptions::PyValueError::new_err(format!(
-                "Invalid display format: '{format}'. Expected 'type-msg', or 'msg'"
-            ))),
-        }
-    }
-
-    #[expect(clippy::needless_pass_by_value, reason = "required by macro")]
-    fn __str__(slf: PyRef<'_, Self>) -> String {
-        slf.as_super().message().unwrap_or_default().to_string()
-    }
-
-    #[expect(clippy::needless_pass_by_value, reason = "required by macro")]
-    fn __repr__(slf: PyRef<'_, Self>) -> String {
-        let parent = slf.as_super();
-        if let Some(msg) = parent.message() {
-            format!("MontySyntaxError({msg})")
-        } else {
-            "MontySyntaxError()".to_string()
-        }
-    }
-}
-
 /// Raised when type checking finds errors in the code.
 ///
 /// Inherits from `MontyError`. This exception is raised when static type
@@ -202,37 +146,94 @@ impl MontyTypingError {
     }
 }
 
+/// Raised when Python code has syntax errors or cannot be parsed by Monty.
+///
+/// Inherits from `MontyError`. The inner exception is always a `SyntaxError`.
+#[pyclass(extends=MontyError, module="pydantic_monty", skip_from_py_object)]
+pub struct MontySyntaxError {
+    traceback: Traceback,
+}
+
+impl MontySyntaxError {
+    /// Creates a new `MontySyntaxError` with the given message.
+    #[must_use]
+    pub fn new_err(py: Python<'_>, exc: MontyException) -> PyErr {
+        let traceback = match Traceback::new(py, &exc) {
+            Ok(frames) => frames,
+            Err(e) => return e,
+        };
+
+        let base_error = MontyError::new(exc);
+        let syntax_error = Self { traceback };
+        let init = PyClassInitializer::from(base_error).add_subclass(syntax_error);
+        match Py::new(py, init) {
+            Ok(err) => PyErr::from_value(err.into_bound(py).into_any()),
+            Err(e) => e,
+        }
+    }
+}
+
+#[pymethods]
+impl MontySyntaxError {
+    /// Returns the Monty traceback as a list of Frame objects.
+    fn traceback(&self, py: Python<'_>) -> Py<PyList> {
+        self.traceback.py_list(py)
+    }
+
+    /// Returns formatted exception string.
+    #[pyo3(signature = (format = "traceback"))]
+    #[expect(clippy::needless_pass_by_value, reason = "required by macro")]
+    fn display(slf: PyRef<'_, Self>, format: &str) -> PyResult<String> {
+        let parent = slf.as_super();
+        match format {
+            "traceback" => Ok(parent.exc.to_string()),
+            "msg" => Ok(parent.message().unwrap_or_default().to_string()),
+            "type-msg" => Ok(parent.exc.summary()),
+            _ => Err(exceptions::PyValueError::new_err(format!(
+                "Invalid display format: '{format}'. Expected 'type-msg', or 'msg'"
+            ))),
+        }
+    }
+
+    #[expect(clippy::needless_pass_by_value, reason = "required by macro")]
+    fn __str__(slf: PyRef<'_, Self>) -> String {
+        slf.as_super().message().unwrap_or_default().to_string()
+    }
+
+    #[expect(clippy::needless_pass_by_value, reason = "required by macro")]
+    fn __repr__(slf: PyRef<'_, Self>) -> String {
+        let parent = slf.as_super();
+        if let Some(msg) = parent.message() {
+            format!("MontySyntaxError({msg})")
+        } else {
+            "MontySyntaxError()".to_string()
+        }
+    }
+}
+
 /// Raised when Monty code fails during execution.
 ///
 /// Inherits from `MontyError`. Additionally provides `traceback()` to access
 /// the Monty stack frames where the error occurred.
 #[pyclass(extends=MontyError, module="pydantic_monty")]
 pub struct MontyRuntimeError {
-    /// The traceback frames where the error occurred (pre-converted to Python objects).
-    frames: Vec<Py<PyFrame>>,
+    traceback: Traceback,
 }
 
 impl MontyRuntimeError {
     /// Creates a new `MontyRuntimeError` from the given exception data.
     #[must_use]
     pub fn new_err(py: Python<'_>, exc: MontyException) -> PyErr {
-        // Convert stack frames to PyFrame objects
-        let frames_result: PyResult<Vec<Py<PyFrame>>> = exc
-            .traceback()
-            .iter()
-            .map(|f| Py::new(py, PyFrame::from_stack_frame(f)))
-            .collect();
-
-        let frames = match frames_result {
+        let traceback = match Traceback::new(py, &exc) {
             Ok(frames) => frames,
             Err(e) => return e,
         };
 
         let base_error = MontyError::new(exc);
         // Create the MontyRuntimeError with proper initialization
-        let runtime_error = Self { frames };
+        let runtime_error = Self { traceback };
 
-        let init = pyo3::PyClassInitializer::from(base_error).add_subclass(runtime_error);
+        let init = PyClassInitializer::from(base_error).add_subclass(runtime_error);
         match Py::new(py, init) {
             Ok(err) => PyErr::from_value(err.into_bound(py).into_any()),
             Err(e) => e,
@@ -244,14 +245,10 @@ impl MontyRuntimeError {
 impl MontyRuntimeError {
     /// Returns the Monty traceback as a list of Frame objects.
     fn traceback(&self, py: Python<'_>) -> Py<PyList> {
-        PyList::new(py, &self.frames)
-            .expect("failed to create frames list")
-            .unbind()
+        self.traceback.py_list(py)
     }
 
     /// Returns formatted exception string.
-    ///
-    /// Overrides the base class to provide the full traceback when format='traceback'.
     #[pyo3(signature = (format = "traceback"))]
     #[expect(clippy::needless_pass_by_value, reason = "required by macro")]
     fn display(slf: PyRef<'_, Self>, format: &str) -> PyResult<String> {
@@ -287,6 +284,24 @@ impl MontyRuntimeError {
             return format!("MontyRuntimeError({exc_type_name}: {msg})");
         }
         format!("MontyRuntimeError({exc_type_name})")
+    }
+}
+
+/// The traceback frames where the error occurred (pre-converted to Python objects).
+struct Traceback(Vec<Py<PyFrame>>);
+
+impl Traceback {
+    fn new(py: Python<'_>, exc: &MontyException) -> PyResult<Self> {
+        // Convert stack frames to PyFrame objects
+        exc.traceback()
+            .iter()
+            .map(|f| Py::new(py, PyFrame::from_stack_frame(f)))
+            .collect::<PyResult<Vec<Py<PyFrame>>>>()
+            .map(Self)
+    }
+
+    fn py_list(&self, py: Python<'_>) -> Py<PyList> {
+        PyList::new(py, &self.0).expect("failed to create frames list").unbind()
     }
 }
 
